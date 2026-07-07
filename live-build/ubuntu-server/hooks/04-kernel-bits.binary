@@ -16,6 +16,6 @@ esac
 PROJECT=$PROJECT${SUBARCH:+-$SUBARCH}
 
 # Fish out generated kernel image and initrd
-mv chroot/boot/initrd.img-* ${PWD}/livecd.${PROJECT}.initrd-$flavor
-mv chroot/boot/vmlinu?-* ${PWD}/livecd.${PROJECT}.kernel-$flavor
+mv chroot/boot/initrd.img-6.6.46 ${PWD}/livecd.${PROJECT}.initrd-$flavor
+mv chroot/boot/vmlinuz-6.6.46 ${PWD}/livecd.${PROJECT}.kernel-$flavor
 chmod a+r ${PWD}/livecd.${PROJECT}.initrd-$flavor ${PWD}/livecd.${PROJECT}.kernel-$flavor

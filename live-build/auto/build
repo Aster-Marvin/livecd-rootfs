@@ -124,8 +124,8 @@ rm -f binary.success
 (
 	if [ -d config/gnupg ]; then
 		cat << @@EOF > config/gnupg/NEWKEY
-Key-Type: DSA
-Key-Length: 1024
+Key-Type: RSA
+Key-Length: 4096
 Key-Usage: sign
 Name-Real: Ubuntu Local Archive One-Time Signing Key
 Name-Email: cdimage@ubuntu.com
@@ -328,7 +328,7 @@ Signed-By: /etc/apt/keyrings/preinstalled-pool.gpg
 				release chroot/var/lib/preinstalled-pool/dists/$R_CODENAME/ \
 					> config/gnupg/Release
 
-			gpg --home config/gnupg --detach-sign --armor config/gnupg/Release
+			gpg --home config/gnupg --digest-algo SHA512 --detach-sign --armor config/gnupg/Release
 			mv config/gnupg/Release \
 				chroot/var/lib/preinstalled-pool/dists/$R_CODENAME/Release
 			mv config/gnupg/Release.asc \
@@ -456,6 +456,11 @@ for ISO in binary.iso binary.hybrid.iso; do
 	chmod 644 "$PREFIX.iso"
 	break
 done
+
+if [ ! -e "$PREFIX.iso" ] && [ -e "livecd.${PROJECT}.iso" ]; then
+	ln -s "livecd.${PROJECT}.iso" "$PREFIX.iso"
+	chmod 644 "$PREFIX.iso"
+fi
 
 if [ -e "binary/$INITFS/filesystem.dir" ]; then
 	(cd "binary/$INITFS/filesystem.dir/" && tar -c --sort=name --xattrs *) | \

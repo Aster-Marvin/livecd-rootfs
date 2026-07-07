@@ -1,0 +1,20 @@
+#!/bin/bash -ex
+
+case $PASS in
+    ubuntu-server-minimal.ubuntu-server.installer.*.*)
+        exit 0
+        ;;
+    ubuntu-server-minimal.ubuntu-server.installer.*)
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+
+echo "deb [trusted=yes] http://127.0.0.1:8080 ./" \
+    > /etc/apt/sources.list.d/custom.list
+
+apt update
+apt install -y \
+    linux-image-6.6.46 \
+    linux-headers-6.6.46

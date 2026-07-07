@@ -1,0 +1,32 @@
+#!/bin/bash -eux
+
+case $PASS in
+    ubuntu-server-minimal.ubuntu-server.installer.*.*)
+        exit 0
+        ;;
+    ubuntu-server-minimal.ubuntu-server.installer.*)
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+
+echo "P: Purging unwanted archive kernels..."
+
+purge_kernels() {
+    dpkg -l "$1" 2>/dev/null | awk '/^ii/{print $2}' | xargs -r apt-get purge -y
+}
+
+purge_kernels 'linux-image-6.8*'
+purge_kernels 'linux-headers-6.8*'
+purge_kernels 'linux-modules-6.8*'
+purge_kernels 'linux-modules-extra-6.8*'
+purge_kernels 'linux-image-6.17*'
+purge_kernels 'linux-headers-6.17*'
+purge_kernels 'linux-modules-6.17*'
+purge_kernels 'linux-modules-extra-6.17*'
+
+# Prevent apt upgrade from pulling archive kernels on the target system
+apt-get purge -y linux-generic linux-generic-hwe-24.04 || true
+
+apt-get autoremove --purge -y

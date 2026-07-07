@@ -1,0 +1,120 @@
+#!/bin/bash -eux
+# vi: ts=4 noexpandtab
+
+case $PASS in
+    ubuntu-server-minimal.ubuntu-server.installer.*.netboot) ;;
+    *) exit 0 ;;
+esac
+
+case $ARCH in
+    arm64|amd64) ;;
+    *) exit 0 ;;
+esac
+
+. config/binary
+. config/common
+
+case ${BINARYFORMAT:-${LB_BINARY_IMAGES:-}} in
+    iso*|usb*) ;;
+    *) exit 0 ;;
+esac
+
+PROJECT=$PROJECT${SUBARCH:+-$SUBARCH}
+
+case $ARCH in
+    arm64) cd_boot_pkg=cd-boot-images-arm64 ;;
+    amd64) cd_boot_pkg=cd-boot-images-amd64 ;;
+esac
+
+STAGE="iso-staging/$ARCH"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+cp -a "chroot/usr/share/${cd_boot_pkg}/tree" "$STAGE/tree"
+mkdir -p "$STAGE/tree/casper" "$STAGE/tree/.disk" "$STAGE/tree/boot/grub"
+
+for pass in $PASSES; do
+    case $pass in
+        *.netboot) continue ;;
+        *generic-hwe*)
+            case $ARCH in
+                arm64) continue ;;
+            esac
+            ;;
+    esac
+    prefix="livecd.${PROJECT}.${pass}"
+    cp "${prefix}.squashfs" "$STAGE/tree/casper/${pass}.squashfs"
+    cp "${prefix}.manifest" "$STAGE/tree/casper/${pass}.manifest"
+    cp "${prefix}.size" "$STAGE/tree/casper/${pass}.size"
+done
+
+cp "livecd.${PROJECT}.manifest" "$STAGE/tree/casper/filesystem.manifest"
+cp "livecd.${PROJECT}.size" "$STAGE/tree/casper/filesystem.size"
+cp "livecd.${PROJECT}.install-sources.yaml" "$STAGE/tree/casper/install-sources.yaml"
+
+cp "livecd.${PROJECT}.kernel-generic" "$STAGE/tree/casper/vmlinuz"
+cp "livecd.${PROJECT}.initrd-generic" "$STAGE/tree/casper/initrd"
+
+if [ ! -d iso-pool-staging/pool ] || [ ! -d iso-pool-staging/dists ]; then
+    echo "iso-pool-staging missing; run 07-generate-iso-pool.binary first" >&2
+    exit 1
+fi
+cp -a iso-pool-staging/pool "$STAGE/tree/"
+cp -a iso-pool-staging/dists "$STAGE/tree/"
+
+touch "$STAGE/tree/.disk/base_installable"
+echo 'full_cd/single' > "$STAGE/tree/.disk/cd_type"
+
+stamp="${BUILDSTAMP:-${NOW:-$(date +%Y%m%d)}}"
+fullname=$(distro-info --fullname --series="$LB_DISTRIBUTION")
+echo "${fullname/Ubuntu/Ubuntu-Server} - Release ${ARCH} (${stamp})" \
+    > "$STAGE/tree/.disk/info"
+
+tmpdir=$(mktemp -d)
+unmkinitramfs "$STAGE/tree/casper/initrd" "$tmpdir"
+if [ -e "$tmpdir/main/conf/uuid.conf" ]; then
+    uuid_conf="$tmpdir/main/conf/uuid.conf"
+elif [ -e "$tmpdir/conf/uuid.conf" ]; then
+    uuid_conf="$tmpdir/conf/uuid.conf"
+else
+    echo "uuid.conf not found in initrd" >&2
+    exit 1
+fi
+cp "$uuid_conf" "$STAGE/tree/.disk/casper-uuid-generic"
+rm -rf "$tmpdir"
+
+cat > "$STAGE/tree/boot/grub/grub.cfg" <<'EOF'
+set timeout=30
+
+loadfont unicode
+
+set menu_color_normal=white/black
+set menu_color_highlight=black/light-gray
+
+menuentry "Try or Install Ubuntu Server(6.6.46 EMMC)" {
+	set gfxpayload=keep
+	linux	/casper/vmlinuz  ---
+	initrd	/casper/initrd
+}
+menuentry 'Boot from next volume' {
+	exit 1
+}
+menuentry 'UEFI Firmware Settings' {
+	fwsetup
+}
+EOF
+
+dest="${PWD}/livecd.${PROJECT}.6.6.46.emmc.iso"
+efi_img="chroot/usr/share/${cd_boot_pkg}/images/boot/grub/efi.img"
+if [ ! -f "$efi_img" ]; then
+    efi_img="chroot/usr/share/${cd_boot_pkg}/images/grub/efi.img"
+fi
+cp "$efi_img" "$STAGE/tree/boot/grub/efi.img"
+cd "$STAGE"
+xorriso -as mkisofs \
+    --efi-boot boot/grub/efi.img \
+    -efi-boot-part --efi-boot-image \
+    --protective-msdos-label -r tree \
+    -o "$dest"
+cd - >/dev/null
+rm -rf iso-staging
+chmod 644 "$dest"

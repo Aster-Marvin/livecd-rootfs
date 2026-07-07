@@ -47,7 +47,7 @@ case \$1 in
 prereqs) exit 0;;
 esac
 
-echo ${kernel_metapkg} > /run/kernel-meta-package
+echo linux-image-6.6.46 > /run/kernel-meta-package
 
 mkdir -p \${rootmnt}/media/filesystem \${rootmnt}/media/full \${rootmnt}/media/minimal
 mount -o ro -t squashfs \${rootmnt}/cdrom/casper/ubuntu-server-minimal.squashfs \${rootmnt}/media/minimal

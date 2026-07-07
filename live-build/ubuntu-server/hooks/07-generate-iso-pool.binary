@@ -1,0 +1,272 @@
+#!/bin/bash -eux
+# vi: ts=4 noexpandtab
+
+shopt -s nullglob
+
+case $PASS in
+    ubuntu-server-minimal.ubuntu-server.installer.*.netboot) ;;
+    *) exit 0 ;;
+esac
+
+case $ARCH in
+    arm64|amd64) ;;
+    *) exit 0 ;;
+esac
+
+. config/binary
+. config/bootstrap
+. config/functions
+
+case ${BINARYFORMAT:-${LB_BINARY_IMAGES:-}} in
+    iso*|usb*) ;;
+    *) exit 0 ;;
+esac
+
+PROJECT=$PROJECT${SUBARCH:+-$SUBARCH}
+
+POOL_DIR="${PWD}/iso-pool-staging"
+GPG_HOME="${PWD}/config/iso-pool-gnupg"
+ISO_POOL_COMPONENTS="${ISO_POOL_COMPONENTS:-main restricted}"
+ISO_POOL_SEEDS="${ISO_POOL_SEEDS:-server-ship-live}"
+
+collect_iso_pool_packages() {
+    local seeds="$ISO_POOL_SEEDS"
+    local unwanted="boot installer required server-live"
+    local expanded="" pkgs="" seed
+
+    for seed in $unwanted; do
+        unwanted="$unwanted $(inheritance "$seed")"
+    done
+
+    for seed in $seeds; do
+        expanded="${expanded} $(inheritance "$seed")"
+    done
+
+    for seed in $expanded; do
+        case " $unwanted " in *" $seed "*) continue ;; esac
+        [ -f "config/germinate-output/$seed" ] || continue
+        pkgs="$pkgs $(awk '{print $1}' "config/germinate-output/$seed" \
+            | grep -vE '^-|^Package|^\|')"
+    done
+
+    echo "$pkgs"
+}
+
+filter_archive_kernels() {
+    tr ' ' '\n' | grep -vE '^linux-(image|headers|modules|modules-extra)(-unsigned)?-[0-9]' \
+        | grep -vE '^linux-(image-|headers-)?generic' \
+        | grep -vE '^linux-(image-|headers-)?generic-hwe-' \
+        | grep -vE '^linux-(cloud-)?tools-[0-9]' \
+        | grep -vE '^linux-libc-dev$' \
+        | tr '\n' ' '
+}
+
+write_iso_pool_sources() {
+    local list="$1"
+    cat > "$list" <<EOF
+deb ${LB_PARENT_MIRROR_CHROOT} ${LB_DISTRIBUTION} main restricted universe multiverse
+deb ${LB_PARENT_MIRROR_CHROOT} ${LB_DISTRIBUTION}-updates main restricted universe multiverse
+deb ${LB_PARENT_MIRROR_CHROOT} ${LB_DISTRIBUTION}-security main restricted universe multiverse
+EOF
+}
+
+download_iso_pool_packages() {
+    local dest="$1"
+    local pkgs="$2"
+    local srclist aptcache
+    srclist=$(mktemp)
+    aptcache=$(mktemp -d)
+    write_iso_pool_sources "$srclist"
+    local -a APT_OPTS=(
+        -o "Dir::Etc::SourceList=$srclist"
+        -o Dir::Etc::SourceParts=/dev/null
+        -o "Dir::Cache=$aptcache"
+        -o Dir::Cache::archives="."
+        -o Acquire::Sandbox::User=root
+    )
+    (
+        cd "$dest"
+        apt-get "${APT_OPTS[@]}" update
+        echo "$pkgs" | xargs -r apt-get "${APT_OPTS[@]}" download
+    )
+    rm -rf "$aptcache" "$srclist"
+}
+
+ensure_iso_pool_gpg() {
+    if gpg --home "$GPG_HOME" --list-secret-keys >/dev/null 2>&1; then
+        return
+    fi
+    gpgconf --kill gpg-agent 2>/dev/null || true
+    rm -rf "$GPG_HOME"
+    mkdir -p "$GPG_HOME"
+    chmod 700 "$GPG_HOME"
+    cat > "$GPG_HOME/gpg.conf" <<'EOF'
+pinentry-mode loopback
+EOF
+    cat > "$GPG_HOME/gpg-agent.conf" <<'EOF'
+allow-loopback-pinentry
+EOF
+    cat > "$GPG_HOME/NEWKEY" <<'EOF'
+Key-Type: RSA
+Key-Length: 4096
+Key-Usage: sign
+Name-Real: Ubuntu ISO Local Pool Signing Key
+Name-Email: cdimage@ubuntu.com
+Expire-Date: 0
+%no-protection
+EOF
+    gpg --home "$GPG_HOME" --batch --pinentry-mode loopback \
+        --passphrase '' --gen-key "$GPG_HOME/NEWKEY"
+}
+
+export_iso_pool_pubkey() {
+    local dest="$1"
+    gpg --home "$GPG_HOME" --batch --yes --output "$dest" --export
+}
+
+copy_kernel_debs() {
+    local dest="$1"
+    local kdebs=()
+    if [ -n "${KERNEL_DEB_REPO_DIR:-}" ]; then
+        kdebs=("$KERNEL_DEB_REPO_DIR"/linux-{image,headers,modules}-6.6.46*.deb)
+        if [ ${#kdebs[@]} -eq 0 ]; then
+            echo "no linux-*-6.6.46*.deb in KERNEL_DEB_REPO_DIR=$KERNEL_DEB_REPO_DIR" >&2
+            exit 1
+        fi
+        cp -a "${kdebs[@]}" "$dest/"
+        return
+    fi
+    if curl -sf --connect-timeout 2 http://127.0.0.1:8080/Packages >/dev/null 2>&1; then
+        local list aptcache
+        list=$(mktemp)
+        aptcache=$(mktemp -d)
+        echo "deb [trusted=yes] http://127.0.0.1:8080 ./" > "$list"
+        local -a APT_OPTS=(
+            -o "Dir::Etc::SourceList=$list"
+            -o Dir::Etc::SourceParts=/dev/null
+            -o "Dir::Cache=$aptcache"
+            -o Dir::Cache::archives="."
+            -o Acquire::Sandbox::User=root
+        )
+        (
+            cd "$dest"
+            apt-get "${APT_OPTS[@]}" update
+            apt-get "${APT_OPTS[@]}" download \
+                linux-image-6.6.46 linux-headers-6.6.46
+        )
+        rm -rf "$aptcache" "$list"
+        return
+    fi
+    echo "KERNEL_DEB_REPO_DIR is unset and http://127.0.0.1:8080 is unavailable" >&2
+    exit 1
+}
+
+inject_iso_pool_keyring() {
+    local sq="$1"
+    [ -f "$sq" ] || return 0
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    unsquashfs -d "$tmpdir" "$sq"
+    mkdir -p "$tmpdir/etc/apt/keyrings" "$tmpdir/etc/apt/trusted.gpg.d" "$tmpdir/etc/subiquity"
+    export_iso_pool_pubkey "$tmpdir/etc/apt/keyrings/iso-pool.gpg"
+    export_iso_pool_pubkey "$tmpdir/etc/apt/trusted.gpg.d/iso-pool.gpg"
+    echo linux-image-6.6.46 > "$tmpdir/etc/subiquity/kernel-meta-package"
+    rm -f "$sq"
+    mksquashfs "$tmpdir" "$sq" -comp gzip -noappend -no-progress
+    rm -rf "$tmpdir"
+}
+
+ensure_iso_pool_gpg
+
+if [ ! -f config/germinate-output/structure ]; then
+    echo "config/germinate-output/structure not found; run lb config first" >&2
+    exit 1
+fi
+
+rm -rf "$POOL_DIR"
+mkdir -p "$POOL_DIR/pool" config/indices
+chmod 755 "$POOL_DIR" "$POOL_DIR/pool"
+
+PKGS=$(collect_iso_pool_packages | filter_archive_kernels | tr -s ' ')
+if [ -z "$PKGS" ]; then
+    echo "no packages collected for ISO pool" >&2
+    exit 1
+fi
+
+download_iso_pool_packages "$POOL_DIR/pool" "$PKGS"
+copy_kernel_debs "$POOL_DIR/pool"
+
+for component in $ISO_POOL_COMPONENTS; do
+  if [ ! -f "config/indices/override.${LB_DISTRIBUTION}.${component}" ]; then
+    (
+        cd config/indices
+        wget -q "${LB_PARENT_MIRROR_CHROOT}/indices/override.${LB_DISTRIBUTION}.${component}"
+        wget -q "${LB_PARENT_MIRROR_CHROOT}/indices/override.${LB_DISTRIBUTION}.extra.${component}"
+    )
+  fi
+done
+
+cat > config/indices/iso-pool-apt.conf <<EOF
+Dir {
+ ArchiveDir "${POOL_DIR}";
+ OverrideDir "config/indices";
+ CacheDir "config/indices";
+}
+Default { Packages::Compress ". gzip"; }
+TreeDefault { Directory "pool"; }
+Tree "dists/${LB_DISTRIBUTION}"
+{
+ Sections "${ISO_POOL_COMPONENTS}";
+ Architectures "${LB_ARCHITECTURES}";
+ BinOverride "override.${LB_DISTRIBUTION}.\$(SECTION)";
+ ExtraOverride "override.${LB_DISTRIBUTION}.extra.\$(SECTION)";
+ Contents " ";
+}
+EOF
+
+for component in $ISO_POOL_COMPONENTS; do
+    mkdir -p "${POOL_DIR}/dists/${LB_DISTRIBUTION}/${component}/binary-${LB_ARCHITECTURES}"
+done
+
+apt-ftparchive generate config/indices/iso-pool-apt.conf
+
+for component in $ISO_POOL_COMPONENTS; do
+    pkg_index="${POOL_DIR}/dists/${LB_DISTRIBUTION}/${component}/binary-${LB_ARCHITECTURES}/Packages.gz"
+    if [ ! -s "$pkg_index" ]; then
+        echo "apt-ftparchive produced empty index: $pkg_index" >&2
+        exit 1
+    fi
+done
+
+R_ORIGIN=$(lsb_release -is)
+R_CODENAME=$(lsb_release -cs)
+R_VERSION=$(lsb_release -rs)
+R_PRETTYNAME=$(echo "$R_CODENAME" | sed -e 's/^\(.\)/\U\1/')
+
+R_COMPONENTS=$(echo "$ISO_POOL_COMPONENTS" | tr ' ' ',')
+
+apt-ftparchive \
+    -o APT::FTPArchive::Release::Origin="$R_ORIGIN" \
+    -o APT::FTPArchive::Release::Label="$R_ORIGIN" \
+    -o APT::FTPArchive::Release::Suite="$R_CODENAME" \
+    -o APT::FTPArchive::Release::Version="$R_VERSION" \
+    -o APT::FTPArchive::Release::Codename="$R_CODENAME" \
+    -o APT::FTPArchive::Release::Description="${R_ORIGIN} ${R_PRETTYNAME} ${R_VERSION}" \
+    -o APT::FTPArchive::Release::Architectures="${LB_ARCHITECTURES}" \
+    -o APT::FTPArchive::Release::Components="${R_COMPONENTS}" \
+    -o APT::FTPArchive::Release::Acquire-By-Hash="yes" \
+    release "${POOL_DIR}/dists/${R_CODENAME}" \
+    > "${GPG_HOME}/Release"
+
+gpg --home "$GPG_HOME" --digest-algo SHA512 --detach-sign --armor "${GPG_HOME}/Release"
+mv "${GPG_HOME}/Release" "${POOL_DIR}/dists/${R_CODENAME}/Release"
+mv "${GPG_HOME}/Release.asc" "${POOL_DIR}/dists/${R_CODENAME}/Release.gpg"
+
+export_iso_pool_pubkey config/iso-pool-keyring.gpg
+
+for sq in \
+    "livecd.${PROJECT}.ubuntu-server-minimal.squashfs" \
+    "livecd.${PROJECT}.ubuntu-server-minimal.ubuntu-server.squashfs" \
+    livecd.${PROJECT}.ubuntu-server-minimal.ubuntu-server.installer.*.squashfs; do
+    inject_iso_pool_keyring "$sq"
+done
